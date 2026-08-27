@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(python --version 2>$null)",
+      "PowerShell(py --version 2>$null)",
+      "PowerShell(python -c \"import pypdf; print\\('pypdf ok'\\)\" 2>$null)",
+      "PowerShell(python -c \"import fitz; print\\('pymupdf ok'\\)\" 2>$null)",
+      "PowerShell(python -m pip install --quiet pymupdf 2>&1)",
+      "PowerShell(python -c \"import fitz; print\\(fitz.__doc__\\)\")",
+      "PowerShell(python -c \"import pymupdf; d=pymupdf.open\\(r'C:\\\\Users\\\\isaac\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-isaac-Desktop-Aurora\\\\2bf8e7c0-885c-44e1-a675-856d3dcbaa5a\\\\scratchpad\\\\paper.pdf'\\); open\\(r'C:\\\\Users\\\\isaac\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-isaac-Desktop-Aurora\\\\2bf8e7c0-885c-44e1-a675-856d3dcbaa5a\\\\scratchpad\\\\paper.txt','w',encoding='utf-8'\\).write\\('\\\\n\\\\n=== PAGE BREAK ===\\\\n\\\\n'.join\\(p.get_text\\(\\) for p in d\\)\\); print\\(d.page_count, 'pages extracted'\\)\")"
+    ]
+  }
+}

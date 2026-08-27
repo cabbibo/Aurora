@@ -1,0 +1,259 @@
+// METHOD 5 — First-principles electron precipitation (the "open niche" from
+// aurora/01-rendering-techniques.md: no known open-source renderer integrates
+// electron trajectories down the dipole field and deposits altitude-banded
+// O/N2 emission — the pieces existed separately; this assembles them).
+//
+// Per frame, on the GPU:
+//   ParticleK : N Monte-Carlo electrons, Maxwellian flux spectrum (Gamma(2)),
+//               loss-cone pitch angles, guiding-center transport along a REAL
+//               dipole geomagnetic field (mirror force included; the curtain's
+//               field-aligned lean EMERGES from the integration), CSDA energy
+//               loss vs an MSIS-fit atmosphere using the Rees electron range
+//                   R(E) = 4.3e-7 + 5.36e-6 E^1.67  [g cm^-2, E in keV]
+//               (Rees 1963/1989), Monte-Carlo pitch-angle scattering
+//               (Highland-type; PITCH ONLY — with a ~meters gyroradius,
+//               cross-field transport is physically suppressed), atomic
+//               deposition of energy into a 3D volume.
+//   ChemK     : per-voxel photochemistry. Energy -> ion pairs (35 eV/pair) ->
+//               excitation partitioned by species electron count; O(1S) and
+//               O(1D) populations integrated IN TIME with exact exponential
+//               updates:
+//                 O(1S): A = 1.35 s^-1 (557.7 nm branch 1.26), quenched by O2/O
+//                 O(1D): A = 0.0093 s^-1 (630.0+636.4 nm), quenched by N2/O2
+//                        k(N2) = 2.3e-11, k(O2) = 3.2e-11 cm^3/s
+//               plus the 1S -> 1D radiative cascade. The 110 s O(1D) lifetime
+//               makes the red top LAG the moving curtain — a real, rarely
+//               rendered effect. Prompt N2+ 427.8 nm and N2 1PG are EMA-smoothed.
+//
+// Declared simplifications: CSDA + pitch diffusion instead of full transport
+// (straggling neglected); analytic MSIS-fit atmosphere; excitation yields per
+// ion pair are literature-typical constants; absolute radiometric scale is a
+// tuned normalization (_QNorm/_EmisGain).
+//
+// Units: lengths km (columns in g/cm^2), densities cm^-3, energies keV, rates s^-1.
+#pragma kernel ParticleK
+#pragma kernel ChemK
+
+#include "Assets/AuroraMethods/Shaders/AuroraCommon.hlsl"
+
+// ---------------- resources ----------------
+RWTexture3D<uint>   _Deposit;   // R32_UInt, atomic energy deposition (fixed point)
+RWTexture3D<float4> _States;    // R=n(O1S), G=n(O1D), B=ema 427.8, A=ema N2 1PG
+RWTexture3D<float4> _Emis;      // linear-sRGB volume emission for the raymarcher
+
+// ---------------- uniforms ----------------
+int    _NumParticles;
+uint   _FrameSeed;
+float  _Time, _Dt;
+float  _E0;             // characteristic energy, keV
+float  _FluxScale;      // particle statistical weight
+float  _ArcSigma;       // curtain thickness (km)
+float  _DriftSpeed;
+float3 _MDir;           // dipole moment direction (unit)
+float  _TopAlt;         // injection altitude (km)
+float  _TopOffsetZ;     // field-line displacement between 110 km and _TopAlt
+float  _DepScale;       // keV -> fixed point
+float  _QNorm;          // fixed point -> keV cm^-3 s^-1
+float  _EmisGain;
+float  _ScatterMul;     // multiple-scattering strength (1 = Highland)
+// volume mapping
+int _NX, _NY, _NZ;
+float _X0, _X1, _Y0, _Y1, _Z0, _Z1;   // world-km bounds of the volume
+
+static const float RE = 6371.0;
+
+// ---------------- RNG (PCG) ----------------
+uint pcg(uint v){ v = v*747796405u + 2891336453u; uint w = ((v >> ((v>>28u)+4u)) ^ v)*277803737u; return (w>>22u)^w; }
+float rand01(inout uint s){ s = pcg(s); return (s >> 8) * (1.0/16777216.0); }
+float randGauss(inout uint s){
+    float u1 = max(rand01(s), 1e-6), u2 = rand01(s);
+    return sqrt(-2.0*log(u1))*cos(6.2831853*u2);
+}
+
+// ---------------- MSIS-fit atmosphere (night, ~65N) ----------------
+// log-linear interpolation between NRLMSISE-00-typical anchors, cm^-3
+static const float ATM_Z[6]  = {100.0, 120.0, 150.0, 200.0, 250.0, 300.0};
+static const float LOG_N2[6] = {29.58, 26.43, 24.12, 21.82, 20.21, 18.83}; // ln n
+static const float LOG_O2[6] = {28.16, 24.63, 21.82, 19.11, 17.22, 15.61};
+static const float LOG_O [6] = {26.72, 24.98, 23.56, 22.11, 21.13, 20.21};
+
+void AtmDensities(float alt, out float nN2, out float nO2, out float nO)
+{
+    float za = clamp(alt, 100.0, 300.0);
+    int i = 0;
+    [unroll] for(int k=0;k<4;k++) if (za > ATM_Z[k+1]) i = k+1;
+    float f = saturate((za - ATM_Z[i]) / (ATM_Z[i+1] - ATM_Z[i]));
+    nN2 = exp(lerp(LOG_N2[i], LOG_N2[i+1], f));
+    nO2 = exp(lerp(LOG_O2[i], LOG_O2[i+1], f));
+    nO  = exp(lerp(LOG_O [i], LOG_O [i+1], f));
+    // below 100 km: mixed atmosphere, ~5.7 km scale height
+    if (alt < 100.0){ float e = exp((100.0-alt)/5.7); nN2 *= e; nO2 *= e; }
+}
+
+float MassDensity(float alt) // g/cm^3
+{
+    float nN2, nO2, nO; AtmDensities(alt, nN2, nO2, nO);
+    return (28.0*nN2 + 32.0*nO2 + 16.0*nO) * 1.6605e-24;
+}
+
+float TempK(float alt) // thermospheric temperature profile
+{
+    return 1000.0 - 800.0*exp(-max(alt-90.0, 0.0)/55.0);
+}
+
+// ---------------- dipole geomagnetic field (direction + relative magnitude) ----------------
+float3 DipoleB(float3 posKm)
+{
+    float3 rv = posKm - float3(0, -RE, 0);
+    float r = length(rv);
+    float3 rh = rv / r;
+    float3 B = (3.0*dot(_MDir, rh)*rh - _MDir) / (r*r*r);
+    return B * (RE*RE*RE); // relative units; only direction & ratios are used
+}
+
+// ---------------- arc footprint (where flux comes down, at ~110 km reference) ----------------
+float ArcZ(float x, float t)
+{
+    return 70.0 + 22.0*sin(x*0.012 + t*0.05)
+                + 28.0*(fbm(float2(x*0.010, t*0.020)) - 0.5)
+                + 5.0*sin(x*0.15 + 8.0*fbm(float2(x*0.05, t*0.10)));  // small folds
+}
+float ArcFlux(float x, float t)
+{
+    float f = 0.35 + 0.65*fbm(float2(x*0.030 - t*_DriftSpeed, t*0.030));
+    float fold = pow(0.5 + 0.5*sin(x*0.30 + 9.0*fbm(float2(x*0.045 + t*0.06, 2.7))), 2.0);
+    return f * (0.25 + fold);
+}
+
+void DepositEnergy(float3 posKm, float keV)
+{
+    float3 uvw = float3((posKm.x - _X0)/(_X1 - _X0),
+                        (posKm.y - _Y0)/(_Y1 - _Y0),
+                        (posKm.z - _Z0)/(_Z1 - _Z0));
+    if (any(uvw < 0.0) || any(uvw > 1.0)) return;
+    uint3 v = uint3(uvw * float3(_NX-1, _NY-1, _NZ-1) + 0.5);
+    InterlockedAdd(_Deposit[v], (uint)(keV * _DepScale));
+}
+
+[numthreads(256,1,1)]
+void ParticleK(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _NumParticles) return;
+    uint seed = pcg(id.x ^ (_FrameSeed * 0x9E3779B9u));
+
+    // ---- spawn: importance-sample the arc footprint ----
+    float x = (rand01(seed) - 0.5)*(_X1 - _X0)*0.98;
+    float zTarget = ArcZ(x, _Time) + randGauss(seed)*_ArcSigma;
+    float w = ArcFlux(x, _Time) * _FluxScale;
+
+    // Maxwellian FLUX spectrum f(E) ~ E exp(-E/E0)  ->  Gamma(2) sampling
+    float E = -_E0 * (log(max(rand01(seed),1e-6)) + log(max(rand01(seed),1e-6)));
+    E = clamp(E, 0.2, 50.0);
+
+    // loss-cone pitch angle (uniform in solid angle within 60 deg)
+    float cosA = lerp(0.5, 1.0, rand01(seed));
+    float sin2A = 1.0 - cosA*cosA;
+
+    // enter at the top of the field line that lands at zTarget
+    float3 pos = float3(x, _TopAlt, zTarget - _TopOffsetZ);
+    float Bprev = length(DipoleB(pos));
+
+    // ---- guiding-center descent with CSDA loss + pitch diffusion ----
+    [loop] for(int s=0; s<256; s++)
+    {
+        float alt = pos.y;
+        if (alt < 78.0 || E < 0.25) break;
+
+        // step along B (down); adaptive: long steps in thin air
+        float ds = lerp(1.2, 6.0, smoothstep(150.0, 320.0, alt));
+        float3 B = DipoleB(pos);
+        float Bmag = length(B);
+        float3 bhat = B / Bmag;
+        float3 dir = (bhat.y < 0.0) ? bhat : -bhat;   // descending sense
+
+        // magnetic mirror: sin^2(alpha)/B invariant
+        sin2A = saturate(sin2A * Bmag/Bprev);
+        Bprev = Bmag;
+        if (sin2A > 0.999) break;                     // mirrored (rare in loss cone)
+        float cA = sqrt(1.0 - sin2A);
+
+        // collisional path exceeds parallel distance by 1/cos(alpha)
+        float pathCm = ds / max(cA, 0.2) * 1.0e5;
+
+        // CSDA: dE/ds = rho / (dR/dE),  dR/dE = 8.95e-6 E^0.67 g cm^-2 keV^-1
+        float rho = MassDensity(alt);
+        float dE = rho * pathCm / (8.95e-6 * pow(E, 0.67));
+
+        if (dE >= E) { DepositEnergy(pos, E * w); break; }
+        E -= dE;
+        DepositEnergy(pos, dE * w);
+
+        // Highland-type multiple scattering, PITCH ANGLE ONLY (magnetized:
+        // gyroradius ~ meters, so cross-field displacement is negligible).
+        // theta0 = 13.6 MeV/(beta c p) sqrt(x/X0), beta*c*p ~= 2E, X0(air) = 37 g/cm^2
+        float th0 = _ScatterMul * (6.8 / E) * sqrt(rho * pathCm / 37.0);
+        float a = sqrt(sin2A);
+        a = clamp(a + randGauss(seed)*th0*0.5, 0.0, 0.995);
+        sin2A = a*a;
+
+        pos += dir * ds;
+    }
+}
+
+[numthreads(4,4,4)]
+void ChemK(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _NX || (int)id.y >= _NY || (int)id.z >= _NZ) return;
+
+    // read + clear this voxel's deposition
+    uint raw = _Deposit[id];
+    _Deposit[id] = 0u;
+    float Q = raw * _QNorm;                 // keV cm^-3 s^-1 (normalized)
+
+    float alt = lerp(_Y0, _Y1, (id.y + 0.5)/_NY);
+    float nN2, nO2, nO; AtmDensities(alt, nN2, nO2, nO);
+    float T = TempK(alt);
+
+    // ion-pair production: 35 eV per pair
+    float Pion = Q / 0.035;
+
+    // energy partition by species electron count (N2:14, O2:16, O:8)
+    float denom = max(14.0*nN2 + 16.0*nO2 + 8.0*nO, 1.0);
+    float fN2 = 14.0*nN2 / denom;
+    float fO  =  8.0*nO  / denom;
+
+    // excitation production rates (yields per ion pair, literature-typical)
+    float q4278 = 0.020 * Pion * fN2;                   // N2+ 1NG, prompt
+    float qN21P = 0.055 * Pion * fN2;                   // N2 1PG, prompt
+    float q1S   = 0.090 * Pion * saturate(2.5*fO);      // needs atomic O
+    float q1Dd  = 0.400 * Pion * saturate(2.5*fO);      // direct + secondaries
+
+    float4 st = _States[id];
+    float n1S = st.r, n1D = st.g;
+
+    // O(1S): A_total = 1.35 s^-1; quench by O2 (k~3e-12) and O (k~2e-14)
+    float loss1S = 1.35 + 3.0e-12*nO2 + 2.0e-14*nO;
+    float ss1S = q1S / loss1S;
+    n1S = ss1S + (n1S - ss1S) * exp(-loss1S * _Dt);     // exact linear update
+
+    // O(1D): A_total = 0.0093 s^-1 (110 s!); quench k(N2)=2.3e-11, k(O2)=3.2e-11
+    // cascade: every 557.7 nm photon leaves an O(1D)
+    float q1D = q1Dd + 1.26 * n1S;
+    float loss1D = 0.0093 + 2.3e-11*nN2 + 3.2e-11*nO2;
+    float ss1D = q1D / loss1D;
+    n1D = ss1D + (n1D - ss1D) * exp(-loss1D * _Dt);
+
+    // prompt lines: EMA (tau ~0.3 s) to average Monte-Carlo shot noise
+    float k = 1.0 - exp(-_Dt / 0.3);
+    float e4278 = lerp(st.b, q4278, k);
+    float eN21P = lerp(st.a, qN21P, k);
+
+    _States[id] = float4(n1S, n1D, e4278, eN21P);
+
+    // volume emission -> linear sRGB (line colors from AuroraCommon)
+    float3 rgb = C_5577 * (1.26 * n1S)          // 557.7 nm
+               + C_6300 * (0.0093 * n1D)        // 630.0 + 636.4 nm
+               + C_4278 * (0.85 * e4278)        // 427.8 nm
+               + C_N21P * (0.60 * eN21P);       // N2 1PG lower border
+    _Emis[id] = float4(rgb * _EmisGain, 1.0);
+}

@@ -1,0 +1,159 @@
+// 2D E×B plasma model of the Gradient Drift Instability at an aurora arc's
+// poleward edge — the mechanism Li et al. (2025, JGR Space Physics,
+// doi:10.1029/2025JA034225) identify as the driver of "Aurora Ripples"
+// (Fragmented Aurora-like Emissions).
+//
+// Reduced two-field electrostatic model (cf. Gondarenko & Guzdar 1999;
+// Keskinen 1984; Linson & Workman 1970), B = B0 ẑ out of plane, units km / s:
+//
+//   continuity :  dn/dt + v·∇n = D ∇²n + S_precip
+//   drift      :  v = ẑ×∇φ + V_drift x̂         (φ in km²/s, B absorbed)
+//   closure    :  ∇·(n ∇φ) = sign · V_L ∂n/∂y   (Pedersen current through the
+//                                                gradient; V_L = arc retreat
+//                                                drift — the GDI driver)
+//
+// Linear growth rate of this system is γ0 = V_L / L (paper Eq. 1), L = density
+// gradient scale length. The arc core is pinned by a precipitation source term;
+// its poleward edge is free, so fingers/ripples grow there when V_L > 0
+// (i.e. only while the arc retreats — the paper's key statistical finding).
+//
+// Grid: x = along-arc (east, periodic), y = poleward. Solved with Jacobi
+// iterations (variable-coefficient Poisson) + semi-Lagrangian advection.
+// This is a qualitative demonstrator of the paper's mechanism, not their
+// full PIC simulation.
+#pragma kernel InitK
+#pragma kernel JacobiK
+#pragma kernel AdvectK
+#pragma kernel FootK
+
+#include "Assets/AuroraMethods/Shaders/AuroraCommon.hlsl"
+
+Texture2D<float>    _NTex;
+Texture2D<float>    _PhiTex;
+RWTexture2D<float>  _NOut;
+RWTexture2D<float>  _PhiOut;
+RWTexture2D<float4> _Foot;
+SamplerState linear_clamp_sampler;
+
+int   _Res;
+float _DomainKm;
+float _Dt;
+float _Time;
+float _VL;         // arc retreat drift (GDI driver), km/s. Paper range: 3-35.
+float _Vdrift;     // along-arc (Hall/electrojet) drift, km/s. Paper: 1-2.
+float _Diff;       // diffusion, km^2/s
+float _ArcY;       // arc center in sim frame, km
+float _ArcSigma;   // arc Gaussian half-width, km (strong arc ~40 km wide)
+float _ArcAmp;     // arc density enhancement over background
+float _SrcRate;    // precipitation source pinning rate, 1/s
+float _SeedLambda; // seeded perturbation wavelength, km (paper gaps: 4-5 km)
+float _DriveSign;
+
+float2 CellKm(uint2 id){ return ((float2(id)+0.5)/_Res - 0.5)*_DomainKm; }
+
+uint xw(int x){ x = (x % _Res + _Res) % _Res; return (uint)x; }   // periodic along arc
+uint yc(int y){ return (uint)clamp(y, 0, _Res-1); }
+
+// scripted arc precipitation (along-arc structure included)
+float ArcProfile(float2 XY, float t)
+{
+    float m = 0.7 + 0.6*fbm(float2(XY.x*0.05, t*0.04));
+    float g = exp(-0.5*pow((XY.y - _ArcY)/_ArcSigma, 2.0));
+    return g*m;
+}
+
+[numthreads(8,8,1)]
+void InitK(uint3 id : SV_DispatchThreadID)
+{
+    float2 XY = CellKm(id.xy);
+    float A = exp(-0.5*pow((XY.y - _ArcY)/_ArcSigma, 2.0));
+
+    // seed: the observed 4-5 km mode at the poleward edge + weak broadband noise
+    float edge = exp(-0.5*pow((XY.y - (_ArcY + _ArcSigma*1.2))/(_ArcSigma*0.8), 2.0));
+    float seed = 0.05*sin(6.28318*XY.x/_SeedLambda)*edge
+               + 0.02*(vnoise(XY*0.8) - 0.5);
+
+    _NOut[id.xy]   = 1.0 + _ArcAmp*A + seed;
+    _PhiOut[id.xy] = 0.0;
+}
+
+[numthreads(8,8,1)]
+void JacobiK(uint3 id : SV_DispatchThreadID)
+{
+    uint2 c = id.xy;
+    float dx = _DomainKm/_Res;
+
+    float nC = _NTex[c];
+    float nE = _NTex[uint2(xw((int)c.x+1), c.y)];
+    float nW = _NTex[uint2(xw((int)c.x-1), c.y)];
+    float nN = _NTex[uint2(c.x, yc((int)c.y+1))];
+    float nS = _NTex[uint2(c.x, yc((int)c.y-1))];
+
+    float pE = _PhiTex[uint2(xw((int)c.x+1), c.y)];
+    float pW = _PhiTex[uint2(xw((int)c.x-1), c.y)];
+    float pN = _PhiTex[uint2(c.x, yc((int)c.y+1))];
+    float pS = _PhiTex[uint2(c.x, yc((int)c.y-1))];
+
+    // face-averaged conductivity weights (Pedersen conductance ~ n)
+    float wE = 0.5*(nC+nE), wW = 0.5*(nC+nW), wN = 0.5*(nC+nN), wS = 0.5*(nC+nS);
+
+    // driver: background current through the density gradient
+    float S = _DriveSign * _VL * (nN - nS)/(2.0*dx);
+
+    float phi = (wE*pE + wW*pW + wN*pN + wS*pS - S*dx*dx) / max(wE+wW+wN+wS, 1e-4);
+    _PhiOut[c] = phi;
+}
+
+[numthreads(8,8,1)]
+void AdvectK(uint3 id : SV_DispatchThreadID)
+{
+    uint2 c = id.xy;
+    float2 XY = CellKm(c);
+    float dx = _DomainKm/_Res;
+
+    float pE = _PhiTex[uint2(xw((int)c.x+1), c.y)];
+    float pW = _PhiTex[uint2(xw((int)c.x-1), c.y)];
+    float pN = _PhiTex[uint2(c.x, yc((int)c.y+1))];
+    float pS = _PhiTex[uint2(c.x, yc((int)c.y-1))];
+    float2 grad = float2(pE-pW, pN-pS)/(2.0*dx);
+
+    // E×B perturbation drift + steady along-arc drift
+    float2 v = float2(_Vdrift, 0.0) + float2(-grad.y, grad.x);
+    float sp = length(v);
+    if (sp > 25.0) v *= 25.0/sp;   // CFL guard
+
+    // semi-Lagrangian backtrace
+    float2 back = XY - v*_Dt;
+    float2 uv = back/_DomainKm + 0.5;
+    float n = _NTex.SampleLevel(linear_clamp_sampler, uv, 0);
+
+    // diffusion
+    float nC = _NTex[c];
+    float nE = _NTex[uint2(xw((int)c.x+1), c.y)];
+    float nW = _NTex[uint2(xw((int)c.x-1), c.y)];
+    float nN = _NTex[uint2(c.x, yc((int)c.y+1))];
+    float nS = _NTex[uint2(c.x, yc((int)c.y-1))];
+    n += _Diff * (nE+nW+nN+nS-4.0*nC)/(dx*dx) * _Dt;
+
+    // precipitation source pins the arc core; the poleward edge stays free
+    float A = ArcProfile(XY, _Time);
+    float nT = 1.0 + _ArcAmp*A;
+    n = lerp(n, nT, saturate(A*1.6)*saturate(_SrcRate*_Dt));
+
+    _NOut[c] = clamp(n, 0.2, 10.0);
+}
+
+[numthreads(8,8,1)]
+void FootK(uint3 id : SV_DispatchThreadID)
+{
+    uint2 c = id.xy;
+    float2 XY = CellKm(c);
+
+    float n = _NTex[c];
+    float A = ArcProfile(XY, _Time);
+
+    // ripple luminosity ~ positive density perturbation vs the scripted arc
+    float d = n - (1.0 + _ArcAmp*A);
+    float gate = smoothstep(-_ArcSigma*0.3, _ArcSigma*0.6, XY.y - _ArcY); // poleward side
+    _Foot[c] = float4(A, saturate(d*1.4)*gate, 0, 0);
+}

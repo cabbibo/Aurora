@@ -1,0 +1,53 @@
+// Procedural electron-precipitation footprint for the factored renderer
+// (Method 3). Stand-in for Lawlor & Genetti's spline + Stam-fluid "stem sim":
+// large-scale arc splines + a slowly ROTATING domain warp that grows folded
+// filaments (the cheap fake of Kelvin–Helmholtz fold growth).
+// Output: R = energy flux Q, G = characteristic energy E0 (keV).
+// In a production pipeline this texture is exactly what a real flux map
+// (NOAA OVATION Prime nowcast, SWMF run) would replace.
+#pragma kernel GenFootprint
+
+#include "Assets/AuroraMethods/Shaders/AuroraCommon.hlsl"
+
+RWTexture2D<float4> _FootprintRW;
+float _Time;
+float _DomainKm;
+int _Res;
+
+[numthreads(8,8,1)]
+void GenFootprint(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_Res || id.y >= (uint)_Res) return;
+
+    float2 xz = ((float2(id.xy)+0.5)/_Res - 0.5)*_DomainKm;
+    float t = _Time;
+
+    // fold-growing warp: displacement field whose direction slowly rotates
+    float2 q = xz*0.008;
+    float2 w = float2(fbm(q + t*0.012), fbm(q + float2(7.7,2.9) - t*0.009)) - 0.5;
+    float ang = t*0.02;
+    float2x2 R = float2x2(cos(ang), sin(ang), -sin(ang), cos(ang));
+    w = mul(R, w);
+    float2 xw = xz + w*70.0;
+
+    // two arc splines (geomagnetic north = y of the footprint)
+    float z1 = 120.0 + 45.0*sin(xw.x*0.0030 + t*0.020) + 60.0*(fbm(float2(xw.x*0.004, t*0.010)) - 0.5);
+    float z2 = -60.0 + 30.0*sin(xw.x*0.0045 - t*0.015 + 1.7);
+    float core1 = exp(-0.5*pow((xw.y - z1)/16.0, 2.0));
+    float core2 = 0.6*exp(-0.5*pow((xw.y - z2)/11.0, 2.0));
+
+    // filament ridges (difference-of-noise creases)
+    float a = fbm(float2(xw.x*0.030, xw.y*0.012) + t*0.030);
+    float b = fbm(float2(xw.x*0.050, xw.y*0.020) - t*0.024 + 3.1);
+    float fil = pow(saturate(1.0 - abs(a-b)*2.4), 4.0);
+
+    float Q = (core1 + core2) * (0.12 + fil) * 1.6;
+
+    // characteristic energy (keV): harder in bright filament cores,
+    // patchy large-scale variation. Soft (~1 keV) precipitation elsewhere
+    // feeds the high red 630.0 nm tops via the deposition LUT.
+    float E0 = 1.2 + 7.0*saturate(0.25 + 0.75*fil*(core1 + core2))
+                   * (0.5 + 0.5*fbm(xw*0.006 + 11.0));
+
+    _FootprintRW[id.xy] = float4(Q, E0, 0, 0);
+}
